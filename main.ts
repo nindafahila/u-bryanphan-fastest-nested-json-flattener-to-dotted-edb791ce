@@ -15,8 +15,10 @@
 // whole table is never copied into one string.
 import { readdirSync, readFileSync, openSync, writeSync, closeSync } from 'node:fs';
 
-const name = readdirSync('/input')[0];
-const rows = JSON.parse(readFileSync('/input/' + name, 'utf8'));
+const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
+const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+const name = readdirSync(inDir)[0];
+const rows = JSON.parse(readFileSync(inDir + '/' + name, 'utf8'));
 
 // Quote exactly when a field holds a comma, a double quote, LF or CR;
 // double any inner quotes. Nothing else is ever quoted.
@@ -84,7 +86,7 @@ const rank = new Int32Array(nCols);
 for (let i = 0; i < nCols; i++) rank[colByPath[sorted[i]]] = i;
 
 const cells = new Array(nCols).fill('');
-const fd = openSync('/output/' + name.slice(0, -3) + '.out', 'w');
+const fd = openSync(outDir + '/' + name.slice(0, -3) + '.out', 'w');
 let out = sorted.map(esc).join(',') + '\n';
 for (let i = 0; i < rows.length; i++) {
   const pairs = allPairs[i];
