@@ -1,106 +1,156 @@
-// Fastest Nested JSON Flattener to Dotted CSV.
+// Fastest Nested JSON Flattener to Dotted CSV (fresh rewrite, 18 Dec 2026)
 //
-// Strategy: one JSON.parse, then a single walk over the parsed rows.
-// Distinct key paths are interned in a path tree (each node caches its
-// children by key and, once it is seen as a leaf, its column id), so the
-// per-field work is one dictionary lookup instead of building dotted
-// strings for every field. Column ids are interned by full dotted path,
-// so a dotted key ("a.b") and the nested path a.b share one column, and
-// a key that holds an object in one row and a leaf in another gets both
-// children and a column. Each row is kept as flat [columnId, cell, ...]
-// pairs with cells CSV-escaped once, when first seen. After all rows are
-// seen the column names are sorted in JavaScript's default string order
-// (UTF-16 code units), each row is materialised into a reusable dense
-// array and joined natively, and the output is written in pieces so the
-// whole table is never copied into one string.
-import { readdirSync, readFileSync, openSync, writeSync, closeSync } from 'node:fs';
+// Reads the single JSON file in /input (or MAKEFUN_INPUT_DIR): an array
+// of row objects, nested at most 32 deep, at most 4 MiB.  Writes
+// /output/<id>.out (or MAKEFUN_OUTPUT_DIR): a header line of every
+// flattened column name (keys joined with ".", a dotted key and the
+// same nested path sharing one column) sorted in JavaScript's default
+// string order, then one CSV line per row.  Cells: strings as decoded
+// text, numbers/booleans as JSON.stringify writes them, arrays as
+// compact JSON.stringify text (never flattened), null and missing
+// fields as empty cells, empty objects naming no column.  A field is
+// quoted exactly when it holds a comma, a double quote, LF or CR, with
+// inner quotes doubled; every line ends with one LF; no BOM.  With no
+// input file it falls back to stdin/stdout for the public sample.
+//
+// Speed shape: one native JSON.parse, one recursive walk per row that
+// interns each column name to a small integer id in a Map (so
+// __proto__/constructor keys are ordinary) and records sparse
+// [columnId, cellText] pairs, then a single default sort of the column
+// names, a remap to sorted positions, and sparse row assembly that
+// fills empty-cell runs with ",".repeat instead of materialising a
+// dense array per row.  Node standard library only, deterministic.
 
-const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
-const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-const name = readdirSync(inDir)[0];
-const rows = JSON.parse(readFileSync(inDir + '/' + name, 'utf8'));
+import { readFileSync, writeFileSync, readdirSync, mkdirSync, chmodSync } from "node:fs";
+import { join } from "node:path";
 
-// Quote exactly when a field holds a comma, a double quote, LF or CR;
-// double any inner quotes. Nothing else is ever quoted.
-const SPECIAL = /[",\r\n]/;
-function esc(s) {
-  if (!SPECIAL.test(s)) return s;
-  return s.indexOf('"') < 0 ? '"' + s + '"' : '"' + s.replaceAll('"', '""') + '"';
+const NEEDS_QUOTE = /[",\n\r]/;
+
+function csvField(text) {
+  return NEEDS_QUOTE.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text;
 }
 
-const colNames = [];
-const colByPath = Object.create(null);
+// Column interning: name -> id, plus the names in first-seen order.
+const columnIds = new Map();
+const columnNames = [];
 
-function makeNode(path) {
-  return { path, col: -1, kids: Object.create(null) };
-}
-const root = makeNode('');
-
-function leafCol(node) {
-  let id = node.col;
-  if (id < 0) {
-    id = colByPath[node.path];
-    if (id === undefined) {
-      id = colNames.length;
-      colByPath[node.path] = id;
-      colNames.push(node.path);
-    }
-    node.col = id;
+function columnId(name) {
+  let id = columnIds.get(name);
+  if (id === undefined) {
+    id = columnNames.length;
+    columnIds.set(name, id);
+    columnNames.push(name);
   }
   return id;
 }
 
-function walk(obj, node, pairs) {
-  const kids = node.kids;
-  for (const k in obj) {
-    const v = obj[k];
-    let child = kids[k];
-    if (child === undefined) {
-      child = makeNode(node.path === '' ? k : node.path + '.' + k);
-      kids[k] = child;
-    }
-    const t = typeof v;
-    if (t === 'string') {
-      pairs.push(leafCol(child), esc(v));
-    } else if (t === 'object') {
-      if (v === null) pairs.push(leafCol(child), '');
-      else if (Array.isArray(v)) pairs.push(leafCol(child), esc(JSON.stringify(v)));
-      else walk(v, child, pairs); // nested plain object ({} adds nothing)
+// Flatten one row object into sparse [columnId, cellText] pairs.
+// `prefix` is the dotted path so far ("" at the top level).
+function flattenRow(obj, prefix, pairs) {
+  for (const key of Object.keys(obj)) {
+    const value = obj[key];
+    const name = prefix === "" ? key : prefix + "." + key;
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      // Nested plain object: replaced by its own fields.  An empty
+      // object contributes nothing, so it names no column.
+      flattenRow(value, name, pairs);
+    } else if (value === null) {
+      pairs.push(columnId(name), "");
+    } else if (typeof value === "string") {
+      pairs.push(columnId(name), value);
+    } else if (Array.isArray(value)) {
+      pairs.push(columnId(name), JSON.stringify(value));
     } else {
-      // number or boolean: String() gives the JSON.stringify form.
-      pairs.push(leafCol(child), '' + v);
+      // Number or boolean: String() matches JSON.stringify here
+      // (1e+21, 1e-7, 0.000001, -2.5, true, false).
+      pairs.push(columnId(name), String(value));
     }
   }
 }
 
-const allPairs = new Array(rows.length);
-for (let i = 0; i < rows.length; i++) {
-  const pairs = [];
-  walk(rows[i], root, pairs);
-  allPairs[i] = pairs;
+function solve(text) {
+  const rows = JSON.parse(text);
+  const sparseRows = new Array(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    const pairs = [];
+    flattenRow(rows[i], "", pairs);
+    sparseRows[i] = pairs;
+  }
+
+  // Header order: JavaScript's default string sort (UTF-16 code
+  // units, whole names, dots included) - exactly names.sort().
+  const sortedNames = columnNames.slice().sort();
+  const width = sortedNames.length;
+  // sortedPos[id] = position of that column in the header.
+  const sortedPos = new Int32Array(width);
+  for (let pos = 0; pos < width; pos++) {
+    sortedPos[columnIds.get(sortedNames[pos])] = pos;
+  }
+
+  const lines = new Array(rows.length + 1);
+  lines[0] = sortedNames.map(csvField).join(",");
+
+  for (let i = 0; i < sparseRows.length; i++) {
+    const pairs = sparseRows[i];
+    if (width === 0) {
+      lines[i + 1] = "";
+      continue;
+    }
+    // Order this row's cells by header position.  Pairs are stored
+    // flat as [id, text, id, text, ...]; build [pos, text] entries.
+    const cells = [];
+    for (let j = 0; j < pairs.length; j += 2) {
+      cells.push([sortedPos[pairs[j]], pairs[j + 1]]);
+    }
+    cells.sort((a, b) => a[0] - b[0]);
+    // Assemble sparsely: commas for the gaps, quoted cells inline.
+    let line = "";
+    let nextPos = 0;
+    for (const [pos, cell] of cells) {
+      // Commas before this cell: one separator plus one per empty
+      // cell skipped (at the line start, only the skipped empties).
+      const commas = pos - nextPos + (nextPos > 0 ? 1 : 0);
+      if (commas > 0) line += ",".repeat(commas);
+      line += csvField(cell);
+      nextPos = pos + 1;
+    }
+    if (nextPos < width) {
+      // Trailing empty cells; a row with no cells at all is width-1
+      // commas (width empty fields), not width.
+      line += ",".repeat(width - nextPos - (nextPos === 0 ? 1 : 0));
+    }
+    lines[i + 1] = line;
+  }
+  return lines.join("\n") + "\n";
 }
 
-const sorted = colNames.slice().sort();
-const nCols = sorted.length;
-const rank = new Int32Array(nCols);
-for (let i = 0; i < nCols; i++) rank[colByPath[sorted[i]]] = i;
-
-const cells = new Array(nCols).fill('');
-const fd = openSync(outDir + '/' + name.slice(0, -3) + '.out', 'w');
-let out = sorted.map(esc).join(',') + '\n';
-for (let i = 0; i < rows.length; i++) {
-  const pairs = allPairs[i];
-  for (let j = 0; j < pairs.length; j += 2) {
-    const r = rank[pairs[j]];
-    pairs[j] = r;
-    cells[r] = pairs[j + 1];
+function main() {
+  const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+  let name = null;
+  try {
+    for (const entry of readdirSync(inDir).sort()) {
+      if (entry.endsWith(".in")) {
+        name = entry;
+        break;
+      }
+    }
+  } catch {
+    name = null;
   }
-  out += cells.join(',') + '\n';
-  for (let j = 0; j < pairs.length; j += 2) cells[pairs[j]] = '';
-  if (out.length > 65536) {
-    writeSync(fd, out);
-    out = '';
+  if (name === null) {
+    process.stdout.write(solve(readFileSync(0, "utf8")));
+    return;
+  }
+  const result = solve(readFileSync(join(inDir, name), "utf8"));
+  mkdirSync(outDir, { recursive: true });
+  const outPath = join(outDir, name.slice(0, -3) + ".out");
+  writeFileSync(outPath, result);
+  try {
+    chmodSync(outPath, 0o644);
+  } catch {
+    // Permissions are best-effort; the bytes are what is graded.
   }
 }
-if (out) writeSync(fd, out);
-closeSync(fd);
+
+main();

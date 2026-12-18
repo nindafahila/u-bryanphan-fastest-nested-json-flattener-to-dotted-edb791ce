@@ -6,11 +6,16 @@
 
 Flatten nested JSON objects into sorted dotted-column CSV rows in pure Node — least CPU time wins.
 
-One `JSON.parse`, a single walk with key paths interned in a cached path
-tree (a dotted key and the same nested path share one column), cells
-CSV-escaped once, columns sorted in JavaScript's default string order,
-rows materialised into a reusable dense array and joined natively, output
-written in pieces.
+One native `JSON.parse`, one recursive walk per row interning each
+dotted column name to a small integer id in a `Map` (a dotted key and
+the same nested path share one column; `__proto__` and `constructor`
+are ordinary names), sparse `[columnId, cellText]` pairs per row,
+columns sorted once in JavaScript's default string order, and sparse
+row assembly that fills empty-cell runs with `",".repeat` instead of
+materialising a dense array per row. Cells are CSV-escaped exactly
+when they hold a comma, quote, LF or CR; arrays stay compact
+`JSON.stringify` text; null and missing fields are empty cells; empty
+objects name no column.
 
 ## Run it
 
